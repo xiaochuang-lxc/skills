@@ -172,6 +172,32 @@ END: { printf("bad=%d left=%d\n", bad, call(swq.left)); }
 - 改动内容：<文件路径 + 行号 + 改动前/后片段>
 - DE 用户决策：批准 / 否决 / 待定（DV 改动填“不适用”；DE 提案必填，含决策依据/日期）
 - 改后验证：<重跑 testcase 结果 / 修复后波形 wawk 复核输出>
+- 波形示意图（WaveDrom，必填）：```wavedrom 代码块，逐拍转录真实波形读取输出，覆盖违例/关键窗口及前后各 2 拍；图下注明取值来源（哪个程序哪段真实输出）
+```
+
+### 波形示意图做法（逐拍转录真实值）
+
+1. 用上方逐拍快照模板在 FST/VCD 上跑出关键窗口的真实 printf 输出（每行一个采样沿）
+2. 逐行转录为 wave 字符：每行输出 = 一个字符；电平信号用 `0`/`1`/`.`（保持），总线用 `=` 配 `data` 按序填真实值；违例沿用 `node` 标记
+3. 代码块贴进归档，图下注明取值来源（程序名 + 窗口）
+
+示例（BitMap dump 尾段真实 wawk 输出 → WaveDrom，末笔 1023 仅 fire 一次）：
+
+```
+cyc=2057 ts=20730 avail_valid=1 avail_ready=1 avail_payload=1022
+cyc=2058 ts=20740 avail_valid=1 avail_ready=1 avail_payload=1023
+cyc=2059 ts=20750 avail_valid=0 avail_ready=1 avail_payload=0
+```
+
+```wavedrom
+{signal: [
+  {name: "clk",           wave: "p.."},
+  {name: "avail_valid",   wave: "1.0", node: "..a"},
+  {name: "avail_ready",   wave: "1.."},
+  {name: "avail_payload", wave: "===", data: ["1022", "1023", "0"]}
+],
+  edge: ["a 末笔 fire 沿，下一沿 valid 已拉低"]
+}
 ```
 
 ## Common Mistakes
@@ -181,6 +207,7 @@ END: { printf("bad=%d left=%d\n", bad, call(swq.left)); }
 | 用“预期输出”/静态推断代替 wawk 真实运行结果 | 改动门禁：必须实际跑通拿到真实输出，报错先修程序 |
 | 根因在 main RTL 却直接修改 | DE 改动只交付提案（标注待用户决策），由用户决定是否修改 |
 | 改动不写归档/DE 提案无决策字段 | 每项改动写 doc/debug_archive/ 记录，DE 用户决策字段必填 |
+| 归档波形示意图凭预期值/代码推断绘制 | 逐拍转录真实 wawk 读取输出（见示意图做法），图下注明来源；没有真实输出先跑 wawk |
 | 首轮就钻 lib 内部信号（fifo.logic_*/RAM 口） | 定位次序：lib 先黑盒只看输入输出，自研排除后才查 lib 内部 |
 | 把 lib 输出异常直接判为 lib bug | 先在 lib 边界比对输入：输入已被自研逻辑污染则 lib 无嫌疑 |
 | 把 `_zz_*` wire 当根因信号、建议改 Verilog assign | 生成物不可改；沿映射链回到 Scala when 分支 |

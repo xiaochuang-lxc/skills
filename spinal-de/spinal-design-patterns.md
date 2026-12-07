@@ -639,6 +639,100 @@ when(state === 2) { output := data }
 | 状态机与数据通路分离 | FSM 只管跳转，数据通路只管计算 |
 | 命名体现角色 | `funcResult`（组合）vs `resultReg`（寄存器） |
 
+#### 资源/时序/功能折中（实战教训）
+
+> **核心思想**：电路设计是**资源（面积/逻辑级数）、时序（关键路径）、功能（正确性）**三者的折中。不要为了功能“看起来更稳”而在时序关键路径上随手加组合逻辑级数；优先用寄存器输出缩短路径，并借助已有硬件机制（如 WriteFirst bypass、流水线）在保证正确性的前提下省掉额外逻辑。
+
+**判定步骤**：
+1. 识别关键路径（如 `输入→命中比较→仲裁 valid`、`状态→次态 mux→寄存器`）。
+2. 比较/仲裁/握手路径上优先用**寄存器输出**，避免喂入组合 mux（`cond ? a : b`）再多一级逻辑。
+3. 功能正确性若可由已有机制（RAM bypass、寄存 valid 的拍差）保证，就不另加组合逻辑。
+4. 显式记录由此产生的**时序-功能耦合约束**（依赖哪个 bypass 深度、哪个优先级），改动这些前提时需重核。
+
+**案例：BitMap 完成指针命中判定**
+
+```scala
+// ✘ 时序较差：next_addr 是组合 mux（rotate ? 新址 : 寄存器），喂进命中比较器
+//    在 cmpl→hit→arbiter 关键路径上多一级逻辑
+val primary_addr_next = rotate_primary ? (backup_addr + 1) | primary_addr
+val cmpl_hit_primary  = cmpl_addr === primary_addr_next
+
+// ✔ 时序较优：直接比寄存器输出，路径短一级
+val cmpl_hit_primary  = cmpl_addr === primary_addr
+```
+
+改用寄存器后，轮换当拍 incoming 地址的 cmpl 会判 miss 走 RAM——但正确性由 **MemWriteFirst bypass** 兑底：fetch valid 是寄存器（轮换 T 置位、T+1 才 fire），cmpl（组合 valid，T fire）读先于 fetch 一拍，cmpl 写@T+3 = fetch 读(T+1)+2，落在 bypass 覆盖范围（源码核实 readLatency=3 覆盖读后 +0/+1/+2）→ fetch rdata 携带该 bit 回 buffer。双 RAM 镜像写同源，RAM0 fetch 读同样 bypass 掉 T+3 镜像写，行为与单 RAM 一致。
+
+**折中结论**：用“对 bypass 深度（+2）与 cmpl>fetch 优先级的耦合”换“关键路径少一级组合逻辑”。约束已写入 design：若改 readLatency 或仲裁优先级需重核。另有 depth=2 边界（incoming 回绕==旧地址）需在轮换拍装载保留命中位防丢——折中后仍须逐边界验证功能。
+
+| 折中维度 | 本例取舍 |
+|----------|----------|
+| 时序 | 命中比较用寄存器输出，关键路径短一级 ✔ |
+| 资源 | 省掉 next_addr 组合 mux 喂比较器的逻辑 ✔ |
+| 功能 | 靠 WriteFirst bypass + 寄存 valid 拍差保证正确，须源码核实 bypass 深度并逐边界（depth=2）验证 |
+| 耦合代价 | 依赖 readLatency=3、cmpl>fetch 优先级；改动需重核（显式记录） |
+
+#### 资源优化常见手法（实战教训）
+
+> 来自 BitMap code review 的资源优化要点，均为“省寄存器/逻辑级数”的可复用手法。
+
+**1. 2 幂计数器免回绕比较**：计数模 depth 为 2 幂时，`addr + 1` 在 addrW 位自然溢出回绕，无需 `(addr === depth-1) ? 0 | addr+1` 的比较+mux。按 `isPow2(depth)` 条件生成：
+```scala
+def wrapInc(a: UInt): UInt =
+  if (isPow2(depth)) (a + U(1, addrW bits))                       // 自然溢出
+  else ((a === U(depth-1, addrW bits)) ? U(0, addrW bits) | (a + U(1, addrW bits)))
+```
+
+**2. 共享移位链，勿重复 Delay；优先 History**：`Delay(sig, n)` 内部是 n 级寄存器，`Delay(sig,2)` 已含 `Delay(sig,1)` 的资源。需多个拍 taps 时用一条链取中间级，不要并列调 `Delay(sig,1)||Delay(sig,2)||Delay(sig,3)`（生成 1+2+3=6 寄存器）。**最紧凑用 `History`**（已源码核实 Utils.scala:1209：`History(sig,n,init)` 返回 `Vec(sig, sig_d1, …, sig_d(n-1))`，下标 0 为当拍）：
+```scala
+val hist = History(fire, 4, init = False)   // [fire, d1, d2, d3]，一行代替 3 句 RegNext
+val read_finished = hist(3)                 // d3 复用
+val inflight = hist.orR                     // Vec[Bool].orR（spinal/lib.scala:45 隐式）= fire||d1||d2||d3
+```
+
+**2b. 特性门控避免死代码**：仅某特性（如 dumpEn）使用的信号，用 `if (en) (...) else False/0` 门控，未使能时不生成逻辑。注意区分：被恒需逻辑复用的中间级（如 read_finished=d3 供 buffer 装载）不是死代码，其链中间级 d1/d2 恒需；真正特性专属的是汇总信号（如 inflight），门控它即可。
+
+**3. 先 mux/OR 后 Delay（资源+时序）**：多个互斥写源各自 `Delay(...,3)` 再 mux/OR，浪费多份延迟寄存器，且 mux/OR 门落在寄存器后的输出路径上。应在 fire 拍先 mux地址/OR使能再共享一级 Delay（读口串行→写源互斥，fire 拍只有一个有效）：
+```scala
+val wr_addr_fire = srcA.fire ? srcA.payload | (srcB.fire ? srcB.payload | srcC.payload)
+val wr_waddr = Delay(wr_addr_fire, 3)        // 一份 3 级地址延迟，代替多份
+val wr_fire  = srcA.fire || srcB.fire || srcC.fire
+val wr_wen   = Delay(wr_fire, 3, init = False) // 先或再打拍：wen 由寄存器直驱，OR 门移到 fire 拍（有裕量）缩短输出路径
+```
+**时序要点**：`wen = Delay(a,3)||Delay(b,3)||Delay(c,3)` 的 OR 门在寄存器后（驱动 RAM.wen 的关键路径）；`Delay(a||b||c,3)` 的 OR 在寄存器前（fire 拍逻辑有裕量），输出仅寄存器直驱。`Delay` 对 OR 线性（init=False 时 `Delay(a||b,n)=Delay(a,n)||Delay(b,n)`）故功能等价。写源互斥时写数据亦可用 mux 代替 when/elsewhen 优先级链。
+
+**3b. 复用仲裁器已 mux 的地址，勿重复 mux**：若多源经仲裁器汇聚，**仲裁器输出 `rcmd.payload` 本就是 mux 选中的一路地址**——后级需该地址打拍时直接 `Delay(rcmd.payload, n)`，不要再按各源 fire 重新 mux 一遍（`wr_addr_fire = srcA.fire ? srcA.payload | …` 是重复仲裁器 mux，白费资源与条件判断）。写回地址=读地址（RMW/clear/init 均写回所读地址），故 `wr_waddr = Delay(写源读口.rcmd.payload, 3)`；读回命中判定（如 dump）亦可复用同一打拍地址。案例：BitMap 单 RAM `wr_waddr` 与 dump 读回地址共用 `ram0_rd_addr_d = Delay(ram0.io.rcmd.payload,3)`，双 RAM 写源读 RAM1 则 `Delay(ram1.io.rcmd.payload,3)`。写使能仍需排除只读源（如 dump）：`wr_wen=Delay(写源 fire OR,3)`，不能直接用 `Delay(rcmd.valid,3)`（含只读源）。
+
+**4. 互斥相位复用计数器**：init 扫描与 clear 扫描先后互斥（init 完成前 clr_pending=0），可共用一个 `scan_ptr`，`when(init_fire || clr_fire){scan_ptr := wrapInc(scan_ptr)}`，省一份计数器。
+
+**5. Delay 返回单独命名**：模块调用 `Delay(...)` 的返回信号需要独立 val 命名，不要内联在 `when(Delay(...))` 或表达式里（可读性/可调试/波形可观测）。
+
+**6. 条件信号用 generate 声明（紧凑化）**：可选特性信号用 `en generate (expr)` 声明（源码核实 Misc.scala:285 `BooleanPimped.generate = if(pimped) block else null.asInstanceOf[T]`，Scala Boolean 经隐式可用），关闭时返回 null不生成硬件、无需 else 哑驱动。其 `.fire` 等被他处引用时用 `if(en) sig.fire else False` 门控（Scala if 惰性求值，关闭分支不触碰 null）：
+```scala
+val dump_event = dumpEn generate Stream(UInt(addrW bits))   // 关闭=null，省 else{valid:=False;ready:=False;payload:=0}
+val clr_read   = dualRamEn generate Stream(UInt(addrW bits))
+val clr_fire   = if (dualRamEn) clr_read.fire else False     // 门控引用，避 null
+when(init_read.fire || clr_fire) { scan_ptr := wrapInc(scan_ptr) }
+```
+若信号必须无条件存在（被他处恒引用），才退而显式驱动 `ready := False` 防 PhaseCheck_noLatchNoOverride 报 NO DRIVER。
+
+#### 避免过度设计：遗留约束随根因消失而移除（实战教训）
+
+> **核心思想**：一个约束（串行化/锁存/状态机）是为解决某个具体问题而设的。当设计演进消除了该问题的根因，约束及其整套控制逻辑就变成**遗留过度设计**，必须一并移除，不能只删根因、留着约束。
+
+**案例：BitMap dump 查询**
+- 原设计：dump 有旁路快路径（resident 命中 1 拍返回）与 RAM 读（3 拍）两条路径，延迟不一致会使无 tag 的 `Flow(Bool)` 输出乱序→为此加 **outstanding=1 串行化**（dump_busy + dump_rd_pending + dump_addr_cap/index_cap 锁存状态机）。
+- 演进：dump 统一走 RAM 读（删旁路）后，**所有 dump 都是统一 3 拍延迟，RAM 读流水天然按 fire 序返回**→乱序根因消失，串行化理由不复存在。
+- 错误：删旁路时只删了 bypass/inflight，却留着 busy/pending/cap 串行化状态机（遗留冗余）。
+- 正确：dump 指令译码后**直接参与读仲裁**（如其他读源），`dumpRsp.valid=Delay(dump_fire,3)`，`dump_addr/index` 经 `Delay(·,3)` 对齐读回。busy/pending/cap 全删。
+
+**可复用原则**：
+1. **根因消失则约束移除**：每次设计变更后问“这个约束当初为解决什么？该问题还在吗？”不在则删整套控制逻辑。
+2. **查询/读源直接参与调度**：不要为某类报文特设串行化侧通道；固定延迟读流水天然保序，让它如其他读源一样进仲裁。
+3. **Delay 自然捕获 fire 拍 payload**：`Delay(sig,n)` 移位链每拍采样，fire+n 拍持有 fire 拍的 sig 值——对齐固定延迟响应无需显式锁存寄存器（`dump_addr_cap` 类）。
+4. ** outstanding 管理是重手段**：仅在响应延迟不一致、或需严格限制在途数时才用；统一延迟流水不需 outstanding=1。
+5. **冗余寄存器与无效守卫**：同 init、同更新条件、同次态的两寄存器恒等（如 `primary_fetch_addr` 与 `primary_addr` 都在 rotate 拍 := primary_addr_next）→其中一个冗余可删；两者的比较守卫（`primary_addr === primary_fetch_addr`）**恒真、从不失配、根本不起保护**。**依赖某守卫前必须核实两信号是否独立演进**；同步更新的寄存器间的守卫是无效逻辑。案例：BitMap fetch 装载守卫恒真，重叠保护实际靠 rotate 拍清零优先（+ “能提前轮换说明 RAM 位已为 0”不变量），而非地址守卫。
+
 ---
 
 ### B11. Stream/Flow 数据流抽象

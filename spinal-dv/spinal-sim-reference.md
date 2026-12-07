@@ -468,17 +468,26 @@ SimConfig.compile(new MyDut).doSim { dut =>
 
 - 同一沿唤醒的所有线程/回调都在(1)/(4)读，读到的是**同一份沿前快照**；任何写入都缓冲到(3)统一应用。
 - Verilator `isBufferedWrite=false`（SimVerilator.scala:109）→ `readBypass=null`（SimManager.scala:139）→ 读直接走 raw，**不会读到本拍刚写的新值**。
-- 因此「同一 wake 内读 {valid, fire, length, cfg, 内部寄存器}」是一致快照，可安全做逐拍参考模型比对。（VPI 后端 `isBufferedWrite` 可能为 true，readBypass 会前递写入值，语义略有差异；本工程用 Verilator。）
+- 因此「同一 wake 内读 {valid, fire, length, cfg, 内部寄存器}」是一致快照，可安全做逐拍参考模型比对。
+- **Icarus（withIVerilog）同沿语义已实证与 Verilator 相同**（1.11.0，2026-12-02 双线程探针）：虽然 `isBufferedWrite=true`（IVerilogBackend.scala:183）且 readBypass 为全局 HashMap（SimManager.scala:139），但 readBypass 更新在 commandBuffer **flush 时**（:327-330，同沿全部线程执行完之后），`#=` 仅入队闭包（:180/185）。实证：同线程写后立即读=旧值；双线程同沿 driver 写/monitor 读=沿前旧值，下一沿才见新值。**§14.5 范式直接适用于 Icarus，无需分沿**。
 
 ### 14.5 由此时序得出的测试平台写法（直接套用）
 
 - **监视握手**：`clockDomain.waitSampling(); if (s.valid.toBoolean && s.ready.toBoolean) { 捕获 s.payload }` —— 恰好捕获**本沿**发生的一次传输，payload 正确。`StreamMonitor`（Stream.scala:28-48，onSamplings 实现）即此语义。
 - **驱动握手**：`s.payload #= x; s.valid #= true; clockDomain.waitSamplingWhere(s.ready.toBoolean)` —— `waitSamplingWhere(cond)`（package.scala:873-885）在沿前判 cond，等到 ready=1 的沿即完成传输，随后拉低 valid。工程 `DataBusShiftSimEnv.sendPkg` 即此写法。
+- **驱动尾拍拉低时机（实践教训，波形证实）**：判据是「最后一笔写入是否已被采样沿采过」。① `waitSamplingWhere(ready)` 返回即 fire 沿（已采过）→ **立即**拉低 valid；若再 `waitSampling()` 才拉低，deassert 写入晚于下一沿采样，末笔被双沿重采（多一笔 fire）。② 循环内最后一笔刚写入尚未到采样沿（如 while 退出）→ 须**再 waitSampling 一拍**让写入被采样后再拉低，否则末笔丢失。两种尾态不可混淆（案例：BitMap dump 驱动 1025 响应根因）。
 - **逐拍白盒账本比对**：同一 wake 读 {valid, fire=valid&&ready, length, cfg, 内部寄存器}（沿前一致快照）→ 按 DUT 状态机算期望次态 → **下一 wake** 比对实际寄存器。内部寄存器须先在硬件侧 `.simPublic()`（package.scala:373，BaseType 级；`Vec[Reg]` 需 `foreach(_.simPublic())`）。
 - **复位**：`waitSampling`/`onSamplings` 受 `isSamplingEnable = 复位释放 && clockEnable`（package.scala:1212）门控；`forkStimulus(period)` 默认复位 16 周期（package.scala:1074）。复位后用 `waitSampling(n)` 跳过。
 - **防挂死**：开头 `SimTimeout(周期数*周期)`。
 - **结束**：自驱动多线程用 `doSimUntilVoid`；记分板用 `ScoreboardInOrder.checkEmptyness()` 终检（官方拼写少一个 i，已核实 Scoreboard.scala:62）。
 - **仿真线程内禁读懒生成信号**：`Stream.fire`（lib Stream.scala:308）、`DataBus.first` 等基于 `signalCache` 的 def 在仿真线程内调用会 NPE——`signalCache` 首行即取 `Component.current.userCache`（core Misc.scala:167-171），仿真阶段 `Component.current` 为 null，**无论是否已缓存都崩**。正确做法：读 `valid`/`ready` 原始信号后在 Scala 层算 `val fire = valid.toBoolean && ready.toBoolean`（本节上文 fire=valid&&ready 即此意）；工程自身 SimEnv 均此写法。
+
+### 14.6 Icarus（withIVerilog）后端已核实语义（1.11.0，2026-12-02 实证）
+
+- **后端可用**：IVerilogBackend.scala 文件头警告「doesn't work」已作废——spike（BitMap 64/16，VPI 编译+vvp 运行+功能断言）与双探针 3/3 通过。VPI 插件需 boost.interprocess 头（header-only，解压 boost 源码包 `boost/` 子树到 g++ 默认搜索路径 /usr/local/include；VpiBackendConfig CC=g++，SimConfig 不暴露 CFLAGS）。
+- **X 态读取**：VpiPlugin.cpp `read_cmd_raw` 对 X/Z 位打 warning「value 'x' ... set to '0'」后经 `sanitize_byte_str` **随机替换 0/1**（seed 关联）；toInt/toBoolean **不抛异常、返回随机值**（实证：X UInt.toInt=144、X Bool.toBoolean=true）。**X 态断言不可用 toBoolean/toInt**，须走波形（VCD）或避免读 X（仅在 valid 时读 payload）。无 init 寄存器复位后仍 X（randomize_in_module 只随机化 vpiNet 不含 vpiReg）。
+- **波形**：Icarus 用 vvp 写 VCD/FST/LXT，不受 Verilator FST 多仿真 SIGSEGV 限制；但工程 testGrouping 仍逐例 fork。
+- **scalatest 3.0.8 陷阱**：带 clue 的 `assert(cond, "msg")` 宏与 classpath scalactic 不兼容（NoSuchMethodError: BooleanMacro.<init>）；用 `println + throw new AssertionError(msg)` 或单参 assert 替代。
 
 ## 15. 仿真代码目录组织与 SimEnv 范式（工程约定，必须遵守）
 

@@ -30,6 +30,15 @@ SpinalHDL 是基于 Scala 的硬件描述语言，通过 Scala 元编程生成�
 3. **互连需求** → 选择总线：低速外设 `APB`，高性能 `AXI`，RISC-V 用 `TileLink`，统一寄存器用 `RegIf`
 4. **时钟需求** → 规划跨时钟域：`BufferCC`(信号)、`StreamFifoCC`(数据流)、`FlowCCByToggle`(脉冲)、Gray编码(指针)
 
+## 设计折中原则（资源/时序/功能）
+
+电路设计是**资源（面积/逻辑级数）、时序（关键路径）、功能（正确性）**的折中，三者不可偏废：
+- 识别关键路径（输入→比较→仲裁 valid、状态→次态 mux→寄存器等），其上优先用**寄存器输出**，避免喂入组合 mux（`cond ? a : b`）多一级逻辑。
+- 功能正确性若可由已有硬件机制（WriteFirst bypass、寄存 valid 的拍差、流水线）保证，就不另加组合逻辑“求稳”。
+- 折中产生的**时序-功能耦合约束**（依赖哪个 bypass 深度/优先级）须显式记录，改动前提时重核；折中后仍须逐边界验证功能（如 depth=2 回绕）。
+- **避免过度设计：遗留约束随根因消失而移除**——约束（串行化/锁存/状态机）为解决某问题而设，设计演进消除根因后须连同整套控制逻辑一并删除（如 dump 统一 RAM 读后延迟一致、流水天然保序，outstanding=1 串行化状态机即冗余）；查询/读源直接参与仲裁，Delay 移位链自然捕获 fire 拍 payload 无需显式锁存。
+- 详见 `spinal-design-patterns.md` B10「资源/时序/功能折中（实战教训）」（BitMap 命中判定案例）。
+
 ## 模块划分原则
 
 - **单一职责**：一个 Component 只做一件事，功能明确
@@ -82,11 +91,15 @@ SpinalHDL 是基于 Scala 的硬件描述语言，通过 Scala 元编程生成�
 - Config 用 `case class`，Component 内 `import config._`
 - 伴生 `object` 提供 `apply()` 工厂方法
 - 信号命名 `snake_case`，类名 `PascalCase`，配置参数 `camelCase`
+- 模块调用 `Delay`/`RegNext` 等返回信号须单独 `val` 命名，不内联在 `when(Delay(...))` 或表达式里（可调试/波形可观测）
+- 可选特性信号用 `en generate (expr)` 条件声明（紧凑化，关闭返回 null 不生成硬件、免 else 哑驱动），引用处用 `if(en) sig.fire else False` 门控避 null；如 `val dumpRsp = dumpEn generate (master Flow(Bool()))`
+- 资源优化手法（2 幂计数器免回绕比较、共享移位链勿重复 Delay、先 mux 后 Delay、互斥相位复用计数器、条件信号 generate 声明）见 `spinal-design-patterns.md` B10「资源优化常见手法」
 - 条件赋值必须用 `when/elsewhen/otherwise` 显式表达优先级，禁止依赖 `setWhen`/`clearWhen` 书写顺序表达隐式优先级（后写获胜）
 - 注释尽可能详尽，关键设计决策必须有中文说明
 - **SpinalConfig 必须 `nameWhenByFile = false`**（工程约定，DE/DV 一致；默认 true 会把 when/switch 条件信号命名为 `when_<文件>_l<行号>`/`switch_<文件>_l<行号>`，false 时条件信号走匿名 `_zz_*` 命名；已源码核实 when.scala:79/153，1.11.0）
 - **SpinalConfig 必须 `genLineComments = true`**（工程约定，与 nameWhenByFile=false 配套：信号名不带行号，改由生成 RTL 的每条赋值语句行尾注释 `// @ <文件>.scala l<行号>` 保留 RTL↔Scala 映射；已源码核实 Statement.scala:322 + ComponentEmitterVerilog.scala:679，快捷方法 `.withLineComment`）
 - **SpinalConfig 必须 `mergeSyncProcess = false`**（工程约定，DE/DV 一致；默认 true 会把同时钟域寄存器合并进同一个 always 块，false 时每个寄存器独立 always 块，RTL 结构与 Scala 寄存器一一对应便于调试定位；已源码核实 ComponentEmitter.scala:202 分组键含 target，1.11.0）
+- **三件套核实版本为 1.11.0**：SpinalHDL-TB 栈（1.15.0）工程沿用前按 spinal-dv §T8 跨版本提示复核，勿把 1.11.0 结论当普适事实
 - main 不混入仿真代码；仿真代码一律放 `src/test/scala` 镜像 main 包目录，SimEnv 继承 DUT 并在 test 侧调 simPublic（范式详见 **spinal-dv** skill）。DUT 内部成员为 `private` 而 test 需观察时，最小放宽为 `private[<包名>]`，仅此一处可见性调整，不加仿真逻辑
 
 ## 参考文件与加载策略
