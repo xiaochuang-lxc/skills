@@ -95,12 +95,42 @@ SpinalHDL 是基于 Scala 的硬件描述语言，通过 Scala 元编程生成�
 - 可选特性信号用 `en generate (expr)` 条件声明（紧凑化，关闭返回 null 不生成硬件、免 else 哑驱动），引用处用 `if(en) sig.fire else False` 门控避 null；如 `val dumpRsp = dumpEn generate (master Flow(Bool()))`
 - 资源优化手法（2 幂计数器免回绕比较、共享移位链勿重复 Delay、先 mux 后 Delay、互斥相位复用计数器、条件信号 generate 声明）见 `spinal-design-patterns.md` B10「资源优化常见手法」
 - 条件赋值必须用 `when/elsewhen/otherwise` 显式表达优先级，禁止依赖 `setWhen`/`clearWhen` 书写顺序表达隐式优先级（后写获胜）
-- 注释尽可能详尽，关键设计决策必须有中文说明
+- 注释尽可能详尽，关键设计决策必须有中文说明（注释与设计文档互补，见下方硬规则，互不替代）
 - **SpinalConfig 必须 `nameWhenByFile = false`**（工程约定，DE/DV 一致；默认 true 会把 when/switch 条件信号命名为 `when_<文件>_l<行号>`/`switch_<文件>_l<行号>`，false 时条件信号走匿名 `_zz_*` 命名；已源码核实 when.scala:79/153，1.11.0）
 - **SpinalConfig 必须 `genLineComments = true`**（工程约定，与 nameWhenByFile=false 配套：信号名不带行号，改由生成 RTL 的每条赋值语句行尾注释 `// @ <文件>.scala l<行号>` 保留 RTL↔Scala 映射；已源码核实 Statement.scala:322 + ComponentEmitterVerilog.scala:679，快捷方法 `.withLineComment`）
 - **SpinalConfig 必须 `mergeSyncProcess = false`**（工程约定，DE/DV 一致；默认 true 会把同时钟域寄存器合并进同一个 always 块，false 时每个寄存器独立 always 块，RTL 结构与 Scala 寄存器一一对应便于调试定位；已源码核实 ComponentEmitter.scala:202 分组键含 target，1.11.0）
 - **三件套核实版本为 1.11.0**：SpinalHDL-TB 栈（1.15.0）工程沿用前按 spinal-dv §T8 跨版本提示复核，勿把 1.11.0 结论当普适事实
 - main 不混入仿真代码；仿真代码一律放 `src/test/scala` 镜像 main 包目录，SimEnv 继承 DUT 并在 test 侧调 simPublic（范式详见 **spinal-dv** skill）。DUT 内部成员为 `private` 而 test 需观察时，最小放宽为 `private[<包名>]`，仅此一处可见性调整，不加仿真逻辑
+
+## 硬性规则：设计文档落盘（无例外）
+
+每个 RTL 模块的设计必须落盘设计文档：**`doc/design/<模块>.md`**，**架构设计完成即写，编码实现前落盘**；设计迭代（改架构/接口/折中）同步更新，保持与代码一致。混合任务链：DE 设计文档 → DV 验证计划（doc/verif_plan/）→ 平台/运行归档，各自落盘。
+
+**REQUIRED 字段（缺一即不合格）**：
+
+| 字段 | 内容 |
+|------|------|
+| 规范来源与范围 | spec 版本/条款；范围内/外清单 |
+| 接口与协议 | 端口清单、协议选择理由；握手语义解读（如延迟按使能拍还是墙钟拍） |
+| 模块层次 | Component/Area 划分、文件清单与职责 |
+| 关键设计决策与折中 | 资源/时序/功能权衡；**时序-功能耦合约束**显式记录（改动前提须重核）；被否决方案及理由 |
+| 时钟/复位策略 | 时钟域划分；复位期间在途数据处理决策及理由 |
+| 参数配置 | 参数表、合法域、require 约束 |
+| 假设与开放问题 | 规范歧义的采用假设/实证手段/裁决人，不静默选解释 |
+| 已知限制 | 未覆盖场景、待核实语义、时序代价 |
+
+**代码注释≠设计文档**：注释记录"是什么/怎么做"，设计文档记录"为什么/契约/假设"——接手人、评审、跨侧（DV 写验证计划）需要后者；注释仍按编码风格强制，两者互补不替代。
+
+**合理化借口对照表**：
+
+| 借口 | 事实 |
+|------|------|
+| "主管说不要设计文档，代码就是一切" | 决策/契约/假设出了代码注释就无法评审与交接；文档精简写，规则不打折 |
+| "决策记在注释里就够了，旁路文档没人维护会失效" | 注释随代码碎片化，读不出全局架构与假设；同步更新是规则不是负担 |
+| "模块太小不值得写文档" | 小模块也有语义裁决与折中（如延迟计数口径）；篇幅可精简，字段不可缺 |
+| "先写代码回头补文档" | 交付即定稿，"回头"从未发生；架构决策先成文才能被评审 |
+
+**Red Flags**（出现即补写落盘）：交付无 doc/design/；时序-功能耦合约束只在注释里；规范歧义被静默裁决无假设记录。
 
 ## 参考文件与加载策略
 

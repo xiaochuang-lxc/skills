@@ -18,9 +18,9 @@ description: >-
 
 | 任务性质 | 目标 skill | 覆盖内容 |
 |----------|-----------|----------|
-| RTL 设计：Spec→架构→代码、Component/Stream/Flow/总线/FSM/Pipeline/跨时钟域、Verilog 生成、设计 API 语义核实 | **spinal-de** | 语法/协议/设计模式/API 手册/内存读加固 + libext 源码 |
+| RTL 设计：Spec→架构→代码、Component/Stream/Flow/总线/FSM/Pipeline/跨时钟域、Verilog 生成、设计 API 语义核实、**设计文档落盘（doc/design/）** | **spinal-de** | 语法/协议/设计模式/API 手册/内存读加固 + libext 源码 + 设计文档硬规则 |
 | 仿真验证：SpinalSim 测试平台（SimEnv/Test）、驱动/监视/记分板、波形、仿真运行与调试（挂死/FST SIGSEGV/UNACCESSIBLE SIGNAL）、调度公平性测量、仿真 API 语义核实；**SpinalHDL-TB 验证库复用（子模块引用/agent/vsc 约束随机与覆盖率）；验证计划（测试点/case 拆解、定向/随机划分、覆盖率收敛）；全流程文档落盘（计划/平台/运行/修复归档）** | **spinal-dv** | SpinalSim 仿真手册（§14-17 已核实）+ spinal-tb-reference.md（TB 方法学）+ spinal-verif-plan.md（验证计划与归档模板） |
-| 混合任务（设计 + 仿真） | 先 **spinal-de** 完成 RTL，再 **spinal-dv**（验证计划→平台搭建→运行归档） | 两侧文档不互相整册加载 |
+| 混合任务（设计 + 仿真） | 先 **spinal-de**（设计文档落盘→RTL），再 **spinal-dv**（验证计划→平台搭建→运行归档） | 两侧文档不互相整册加载 |
 
 ## 执行要求
 
